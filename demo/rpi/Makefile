@@ -24,6 +24,7 @@ CPPFLAGS += \
 DEMO_SRCS := \
 	main.c \
 	demo_imu.c \
+  demo_servo.c \
 	demo_link.c
 
 EXTERNAL_SRCS := \

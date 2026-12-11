@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Live IMU glider demo: standard-library Python + tkinter.
+"""Live IMU glider + tailfin servo demo: standard-library Python + tkinter.
 
 Usage:
-    python main.py 192.168.1.50
-    python main.py 192.168.1.50 --fullscreen
+    python main.py 10.0.1.6
+    python main.py 10.0.1.6 --fullscreen
 
-Keys:
-    t   temporary hardware Z-tare, then reset the display reference
+Keys (window must have focus):
+    t   temporary hardware Z-tare, then reset display reference
+    ,   tailfin -1 deg
+    .   tailfin +1 deg
+    r   tailfin reset to 0 deg
+    d   toggle slow tailfin demo sweep
     x   stop the Pi demo application and close the viewer
-
-The window must have keyboard focus.
 """
 
 import argparse
@@ -28,9 +30,14 @@ from glider import (
     Glider,
     axis_matrix,
     determinant,
+    draw_tail_closeup,
     relative_rotation,
 )
 
+
+# ---- Easy-to-edit tailfin display settings ----
+TAIL_DISPLAY_SCALE = 1.5     # Visual exaggeration multiplier (readout stays real)
+TAIL_DISPLAY_SIGN = 1        # Set to -1 to invert displayed tailfin pitch direction
 
 TARGET_HZ = 30.0
 NETWORK_STALE_SECONDS = 0.75
@@ -80,7 +87,7 @@ def set_dpi_awareness():
 def parse_snapshot(line, session):
     fields = line.split()
 
-    if len(fields) != 17 or fields[0] != "D" or fields[1] != "1":
+    if len(fields) not in (17, 19) or fields[0] != "D" or fields[1] != "1":
         raise ValueError("invalid telemetry frame")
 
     values = [int(value) for value in fields[2:13]]
@@ -107,6 +114,9 @@ def parse_snapshot(line, session):
     if min(serial, reference, epoch, sequence, age_ms, tare_id) < 0:
         raise ValueError("negative telemetry identity")
 
+    servo_angle = int(fields[17]) if len(fields) == 19 else 0
+    servo_demo = bool(int(fields[18])) if len(fields) == 19 else False
+
     return {
         "session": session,
         "serial": serial,
@@ -121,6 +131,8 @@ def parse_snapshot(line, session):
         "error": error,
         "accuracy": accuracy,
         "q": q,
+        "servo_angle": servo_angle,
+        "servo_demo": servo_demo,
         "received": time.perf_counter(),
     }
 
@@ -132,7 +144,7 @@ class Link:
         self.host = host
         self.port = port
         self.lock = threading.Lock()
-        self.commands = queue.Queue(maxsize=4)
+        self.commands = queue.Queue(maxsize=16)
         self.quit_requested = threading.Event()
         self.finished = threading.Event()
         self.pi_stopped = threading.Event()
@@ -162,15 +174,18 @@ class Link:
             self.connected = connected
             self.message = message
 
-    def tare(self, request_id):
+    def send_command(self, text):
         if self.quit_requested.is_set():
             return False
 
         try:
-            self.commands.put_nowait(f"T {request_id}\n".encode("ascii"))
+            self.commands.put_nowait((text + "\n").encode("ascii"))
             return True
         except queue.Full:
             return False
+
+    def tare(self, request_id):
+        return self.send_command(f"T {request_id}")
 
     def stop(self):
         self.quit_requested.set()
@@ -214,12 +229,11 @@ class Link:
                 self._status(True, "Waiting for Pi application to stop")
 
             if not exit_sent:
-                try:
-                    payload = self.commands.get_nowait()
-                except queue.Empty:
-                    payload = None
-
-                if payload is not None:
+                while True:
+                    try:
+                        payload = self.commands.get_nowait()
+                    except queue.Empty:
+                        break
                     self._send(sock, payload)
 
             readable, _, exceptional = select.select(
@@ -361,13 +375,13 @@ class Viewer:
         self.next_frame = self.fps_start
 
         self.root = tk.Tk()
-        self.root.title("Glider IMU orientation demo")
+        self.root.title("Glider IMU & Tailfin Demo")
 
         if args.fullscreen:
             self.root.attributes("-fullscreen", True)
         else:
-            self.root.geometry("1100x800")
-            self.root.minsize(640, 480)
+            self.root.geometry("1280x760")
+            self.root.minsize(780, 480)
 
         self.canvas = tk.Canvas(
             self.root, bg=BACKGROUND, highlightthickness=0
@@ -382,8 +396,7 @@ class Viewer:
         if determinant(self.mapping) < 0:
             print(
                 "WARNING: --axes uses a reflected coordinate mapping. "
-                "The supplied forward/left/down description is not a "
-                "right-handed physical sensor frame. Verify rotation signs."
+                "Verify rotation signs."
             )
 
     def flash(self, text, seconds=3.0):
@@ -392,6 +405,7 @@ class Viewer:
 
     def on_key_press(self, event):
         key = (event.keysym or "").lower()
+        char = event.char or ""
 
         if key == "x":
             self.begin_exit()
@@ -401,6 +415,22 @@ class Viewer:
             if not self.t_down:
                 self.t_down = True
                 self.request_tare()
+            return "break"
+
+        if char == "," or key == "comma":
+            self.link.send_command("M -")
+            return "break"
+
+        if char == "." or key == "period":
+            self.link.send_command("M +")
+            return "break"
+
+        if key == "r":
+            self.link.send_command("M R")
+            return "break"
+
+        if key == "d":
+            self.link.send_command("M D")
             return "break"
 
         return None
@@ -572,12 +602,34 @@ class Viewer:
         except ValueError as exc:
             self.flash(f"Orientation rejected: {exc}")
 
-        width = max(320, self.canvas.winfo_width())
-        height = max(240, self.canvas.winfo_height())
+        width = max(480, self.canvas.winfo_width())
+        height = max(320, self.canvas.winfo_height())
+        split_x = int(width * 2 / 3)
+
+        real_deg = data["servo_angle"] if data is not None else 0
+        servo_demo = data["servo_demo"] if data is not None else False
+        display_deg = real_deg * TAIL_DISPLAY_SCALE * TAIL_DISPLAY_SIGN
 
         self.canvas.delete("all")
-        self.model.draw(self.canvas, width, height, self.rotation)
 
+        # Left 2/3: 3D glider with pitching tailfin
+        self.model.draw(
+            self.canvas, 0, 0, split_x, height, self.rotation,
+            tail_deg=display_deg,
+        )
+
+        # Panel divider
+        self.canvas.create_line(
+            split_x, 0, split_x, height, fill="#cbd5e1", width=2
+        )
+
+        # Right 1/3: 2D tailfin close-up
+        draw_tail_closeup(
+            self.canvas, split_x, 0, width - split_x, height,
+            real_deg, display_deg, servo_demo, TAIL_DISPLAY_SCALE,
+        )
+
+        # Left panel HUD
         title, color = self.status(data, connected, message, now)
 
         self.canvas.create_text(
@@ -591,7 +643,6 @@ class Viewer:
         )
 
         detail = f"Viewer {self.fps:.1f} fps"
-
         if data is not None:
             detail += (
                 f"   |   RV status {data['accuracy']}/3"
@@ -610,15 +661,15 @@ class Viewer:
         )
         self.canvas.create_text(
             20, height - 18, anchor="sw",
-            text="t: temporary Z-tare + reference reset     x: exit demo"
-                 "     Click this window for keyboard focus",
+            text="t: Z-tare + reset     x: exit demo"
+                 "     Click window for focus",
             fill="#38465a", font=("Segoe UI", 10),
         )
 
         if now < self.notice_until and not self.closing:
             self.canvas.create_text(
-                width / 2, 125, anchor="n",
-                width=max(280, width - 80),
+                split_x / 2, 125, anchor="n",
+                width=max(240, split_x - 60),
                 text=self.notice, fill="#a45e00",
                 font=("Segoe UI", 13, "bold"),
             )
@@ -631,7 +682,6 @@ class Viewer:
             self.frames = 0
             self.fps_start = done
 
-        # Skip missed deadlines instead of scheduling catch-up redraws.
         period = 1.0 / TARGET_HZ
         self.next_frame += period
 
@@ -668,8 +718,7 @@ def arguments():
     parser.add_argument("--elevation", type=float, default=25.0)
     parser.add_argument(
         "--inverse-quaternion", action="store_true",
-        help="transpose incoming quaternion rotations; diagnostic option "
-             "for validating the sensor's rotation convention",
+        help="transpose incoming quaternion rotations",
     )
     args = parser.parse_args()
 
@@ -699,4 +748,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    

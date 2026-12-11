@@ -12,6 +12,7 @@
 
 #include "demo_imu.h"
 #include "demo_link.h"
+#include "demo_servo.h"
 #include "rt/realtime.h"
 
 #define SERVICE_PERIOD_SECONDS 0.001
@@ -30,10 +31,7 @@ static void usage(const char *program)
             "Usage: %s [--port 8765] [--rt]\n"
             "\n"
             "  --port N   TCP listening port\n"
-            "  --rt       Attempt SCHED_FIFO priority 30 and memory locking\n"
-            "\n"
-            "Without --rt, use the same periodic timer with normal scheduling.\n"
-            "Use only on your trusted, dedicated demo network.\n",
+            "  --rt       Attempt SCHED_FIFO priority 30 and memory locking\n",
             program);
 }
 
@@ -60,6 +58,7 @@ static bool parse_port(const char *text, uint16_t *port)
 int main(int argc, char **argv)
 {
     DemoImu imu;
+    DemoServo servo;
     DemoLink link;
     DemoImuSnapshot snapshot;
     struct sigaction action;
@@ -107,16 +106,27 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    if (!demo_servo_open(&servo, 0, 0,
+                         DEMO_SERVO_CENTER_US, DEMO_SERVO_US_PER_DEG)) {
+        fprintf(stderr,
+                "Warning: servo PWM init failed (pwmchip0/pwm0). "
+                "Continuing with IMU only.\n");
+    } else {
+        puts("Servo PWM ready on GPIO 12 (Pin 32), clamped to [-15, +15] deg.");
+    }
+
     demo_imu_snapshot(&imu, &snapshot);
 
     if (!demo_link_start(&link, port, &snapshot)) {
         perror("TCP server");
+        demo_servo_close(&servo);
         demo_imu_close(&imu);
         return EXIT_FAILURE;
     }
 
     printf("Listening on TCP port %u.\n", (unsigned)port);
-    puts("Laptop controls: t = temporary Z-tare, x = exit application.");
+    puts("Laptop controls: t = Z-tare, ',' / '.' = tail -/+1 deg, "
+         "r = tail 0, d = tail demo, x = exit.");
 
     if (use_rt) {
         RT_StartStatus_t status =
@@ -132,6 +142,7 @@ int main(int argc, char **argv)
 
     if (RT_Reset() != 0) {
         fputs("Could not arm periodic timer.\n", stderr);
+        demo_servo_close(&servo);
         demo_imu_close(&imu);
         demo_link_stop(&link);
         return EXIT_FAILURE;
@@ -142,6 +153,8 @@ int main(int argc, char **argv)
 
     while (!interrupted && !demo_link_exit_requested(&link)) {
         uint32_t request_id;
+        DemoServoCmd servo_cmd;
+        uint64_t now;
         int sleep_result;
 
         if (demo_link_take_tare(&link, &request_id)) {
@@ -153,9 +166,15 @@ int main(int argc, char **argv)
             }
         }
 
+        now = demo_now_ns();
+        while (demo_link_take_servo(&link, &servo_cmd)) {
+            demo_servo_apply(&servo, servo_cmd, now);
+        }
+        demo_servo_service(&servo, now);
+
         demo_imu_service(&imu);
         demo_imu_snapshot(&imu, &snapshot);
-        demo_link_publish(&link, &snapshot);
+        demo_link_publish(&link, &snapshot, servo.angle_deg, servo.demo_mode);
 
         if (snapshot.phase != previous_phase ||
             snapshot.error != previous_error) {
@@ -179,7 +198,8 @@ int main(int argc, char **argv)
         }
     }
 
-    puts("Closing IMU and stopping demo.");
+    puts("Closing servo, IMU, and stopping demo.");
+    demo_servo_close(&servo);
     demo_imu_close(&imu);
     demo_link_stop(&link);
     puts("Demo stopped. Raspberry Pi remains running.");

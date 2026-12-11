@@ -1,18 +1,9 @@
-"""Procedural glider geometry and quaternion-based orientation.
+"""Procedural glider geometry, quaternion orientation, and 2D tailfin close-up.
 
 Model coordinates:
     nose: -X
     left wing: -Y
     top: +Z
-
-The default mapping implements the supplied description literally:
-    IMU +X -> nose (-model X)
-    IMU +Y -> left (-model Y)
-    IMU +Z -> bottom (-model Z)
-
-That mapping has determinant -1. It is a coordinate relabeling, not a
-physically realizable rotation between two right-handed frames. Verify
-the actual sensor axes before presenting.
 """
 
 import math
@@ -146,21 +137,32 @@ def view_matrix(azimuth=VIEW_AZ_DEG, elevation=VIEW_EL_DEG):
     return matmul(rx, rz)
 
 
+def rot_y(radians):
+    c, s = math.cos(radians), math.sin(radians)
+    return (
+        (c, 0.0, s),
+        (0.0, 1.0, 0.0),
+        (-s, 0.0, c),
+    )
+
+
 def rgb(color):
     return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
 
 
 class Glider:
-    """Small opaque mesh, triangulated and drawn using painter ordering."""
+    """Simplified 3D glider matching the updated CAD with pitching tailfin."""
 
     def __init__(self, azimuth=VIEW_AZ_DEG, elevation=VIEW_EL_DEG):
         self.faces = []
+        self.tail_faces = []
         self.view = view_matrix(azimuth, elevation)
         self.light = unit((-0.35, -0.6, 0.7))
         self.shift_x = 0.15
+        self.tail_pivot = (1.16 - self.shift_x, 0.0, 0.0)
         self._build()
 
-    def _face(self, vertices, color, inside):
+    def _face(self, target, vertices, color, inside):
         vertices = [
             (x - self.shift_x, y, z) for x, y, z in vertices
         ]
@@ -168,7 +170,6 @@ class Glider:
             inside[0] - self.shift_x, inside[1], inside[2]
         )
 
-        # Triangulation reduces, but does not eliminate, painter-sort errors.
         for i in range(1, len(vertices) - 1):
             triangle = (vertices[0], vertices[i], vertices[i + 1])
             center = tuple(sum(p[k] for p in triangle) / 3.0
@@ -183,7 +184,7 @@ class Glider:
             if dot(normal, sub(center, inside)) < 0:
                 normal = tuple(-value for value in normal)
 
-            self.faces.append((triangle, center, normal, rgb(color)))
+            target.append((triangle, center, normal, rgb(color)))
 
     @staticmethod
     def _ring(x, radius, sides=12):
@@ -196,37 +197,17 @@ class Glider:
             for k in range(sides)
         ]
 
-    def _tube(self, rings, color):
+    def _tube(self, target, rings, color):
         for (x0, r0), (x1, r1) in zip(rings, rings[1:]):
             a, b = self._ring(x0, r0), self._ring(x1, r1)
             inside = ((x0 + x1) / 2, 0.0, 0.0)
 
             for k in range(len(a)):
                 j = (k + 1) % len(a)
-                self._face((a[k], a[j], b[j], b[k]), color, inside)
+                self._face(target, (a[k], a[j], b[j], b[k]), color, inside)
 
-    def _box(self, center, half_size, color):
-        cx, cy, cz = center
-        dx, dy, dz = half_size
-        x0, x1 = cx - dx, cx + dx
-        y0, y1 = cy - dy, cy + dy
-        z0, z1 = cz - dz, cz + dz
-
-        faces = (
-            ((x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)),
-            ((x0, y0, z0), (x0, y1, z0), (x1, y1, z0), (x1, y0, z0)),
-            ((x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)),
-            ((x0, y1, z0), (x0, y1, z1), (x1, y1, z1), (x1, y1, z0)),
-            ((x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0)),
-            ((x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)),
-        )
-
-        for face in faces:
-            self._face(face, color, center)
-
-    def _wings(self, x0, x1, y0, y1, top, bottom, strips=3):
-        thickness = 0.018
-
+    def _wings(self, target, x0, x1, y0, y1, top, bottom,
+               thickness=0.022, strips=3):
         for sign in (-1, 1):
             for i in range(strips):
                 ya = sign * (y0 + (y1 - y0) * i / strips)
@@ -235,11 +216,13 @@ class Glider:
                 inside = ((x0 + x1) / 2, (lo + hi) / 2, 0.0)
 
                 self._face(
+                    target,
                     ((x0, lo, thickness), (x1, lo, thickness),
                      (x1, hi, thickness), (x0, hi, thickness)),
                     top, inside,
                 )
                 self._face(
+                    target,
                     ((x0, lo, -thickness), (x0, hi, -thickness),
                      (x1, hi, -thickness), (x1, lo, -thickness)),
                     bottom, inside,
@@ -247,6 +230,7 @@ class Glider:
 
                 for xa in (x0, x1):
                     self._face(
+                        target,
                         ((xa, lo, -thickness), (xa, hi, -thickness),
                          (xa, hi, thickness), (xa, lo, thickness)),
                         bottom, inside,
@@ -255,6 +239,7 @@ class Glider:
                 if i == strips - 1:
                     outer = yb
                     self._face(
+                        target,
                         ((x0, outer, -thickness),
                          (x1, outer, -thickness),
                          (x1, outer, thickness),
@@ -263,44 +248,55 @@ class Glider:
                     )
 
     def _build(self):
-        dome = [(-1.0, 0.0)]
-
+        # Red nose dome
+        dome = [(-1.02, 0.0)]
         for angle in (75, 55, 35, 15, 0):
             a = math.radians(angle)
-            dome.append((-0.75 - 0.25 * math.sin(a),
+            dome.append((-0.77 - 0.25 * math.sin(a),
                          0.25 * math.cos(a)))
+        self._tube(self.faces, dome, "#d01e18")
 
-        self._tube(dome, "#d01010")
-        self._tube([(-0.75, 0.25), (-0.10, 0.25)], "#b058c8")
-        self._tube([(-0.10, 0.25), (0.20, 0.25)], "#4a2fbd")
+        # Blue front ring, orange hull with middle blue ring, blue rear ring
+        self._tube(self.faces, [(-0.77, 0.25), (-0.64, 0.25)], "#1b4cc4")
+        self._tube(self.faces, [(-0.64, 0.25), (-0.28, 0.25)], "#c86414")
+        self._tube(self.faces, [(-0.28, 0.25), (-0.17, 0.25)], "#1b4cc4")
+        self._tube(self.faces, [(-0.17, 0.25), (0.20, 0.25)], "#c86414")
+        self._tube(self.faces, [(0.20, 0.25), (0.34, 0.25)], "#1b4cc4")
+
+        # Green tapering rear cone + tail hub
         self._tube(
-            [(0.20, 0.25), (0.45, 0.25), (0.80, 0.08),
-             (1.20, 0.07), (1.28, 0.11), (1.36, 0.09), (1.40, 0.0)],
-            "#6fba2c",
+            self.faces,
+            [(0.34, 0.25), (0.52, 0.20), (0.78, 0.12),
+             (1.06, 0.10), (1.24, 0.09), (1.30, 0.0)],
+            "#78c828",
         )
 
-        self._wings(-0.50, -0.12, 0.24, 1.05,
-                    "#d4c400", "#14b5b5")
-        self._wings(1.12, 1.32, 0.10, 0.62,
-                    "#4f9a1a", "#2f6d10", strips=2)
+        # Wide cyan main wings (darker teal underside for inversion cue)
+        self._wings(self.faces, -0.56, 0.06, 0.24, 1.05,
+                    "#18cfd0", "#0d8a8c", thickness=0.026, strips=3)
 
-        # Bottoms are above the maximum hull radius of 0.25.
-        # No viewer-directed depth bias: underside occlusion stays meaningful.
-        self._box((-0.73, 0.0, 0.30),
-                  (0.05, 0.05, 0.04), "#d2640a")
-        self._box((-0.34, 0.0, 0.31),
-                  (0.07, 0.07, 0.05), "#1f78c8")
+        # Pitching green tailfins (stored separately for local Y-axis pitch)
+        self._wings(self.tail_faces, 1.05, 1.27, 0.09, 0.64,
+                    "#78c828", "#4e8f16", thickness=0.018, strips=2)
 
-    def draw(self, canvas, width, height, rotation):
-        matrix = matmul(self.view, rotation)
-        scale = min(width / 3.7, height / 3.4)
-        cx, cy = width / 2, height / 2 + 0.04 * height
-        visible = []
+    def _emit_faces(self, visible, face_list, matrix, pitch_m=None):
+        px, py, pz = self.tail_pivot
 
-        for triangle, center, normal, base in self.faces:
+        for triangle, center, normal, base in face_list:
+            if pitch_m is not None:
+                local_v = [
+                    (p[0] - px, p[1] - py, p[2] - pz) for p in triangle
+                ]
+                pitched_v = [apply(pitch_m, p) for p in local_v]
+                triangle = tuple(
+                    (p[0] + px, p[1] + py, p[2] + pz) for p in pitched_v
+                )
+                lc = (center[0] - px, center[1] - py, center[2] - pz)
+                pc = apply(pitch_m, lc)
+                center = (pc[0] + px, pc[1] + py, pc[2] + pz)
+                normal = apply(pitch_m, normal)
+
             normal_view = apply(matrix, normal)
-
-            # Viewer looks toward +Y; visible outward normals face -Y.
             if normal_view[1] >= -1e-9:
                 continue
 
@@ -313,6 +309,17 @@ class Glider:
             )
             visible.append((depth, vertices, color))
 
+    def draw(self, canvas, x0, y0, width, height, rotation, tail_deg=0.0):
+        matrix = matmul(self.view, rotation)
+        scale = min(width / 3.4, height / 3.2)
+        cx = x0 + width / 2.0
+        cy = y0 + height / 2.0 + 0.04 * height
+        visible = []
+
+        self._emit_faces(visible, self.faces, matrix)
+        pitch_m = rot_y(math.radians(-tail_deg))
+        self._emit_faces(visible, self.tail_faces, matrix, pitch_m=pitch_m)
+
         visible.sort(key=lambda face: -face[0])
 
         for _, vertices, color in visible:
@@ -323,4 +330,99 @@ class Glider:
             canvas.create_polygon(
                 points, fill=color, outline=color, width=1
             )
-            
+
+
+def draw_tail_closeup(canvas, x0, y0, width, height,
+                      real_deg, display_deg, demo_mode, scale):
+    """2D side-profile close-up of the tailfin pivoting in place."""
+    cx = x0 + width * 0.48
+    cy = y0 + height * 0.52
+    radius = min(width, height) * 0.34
+
+    # Header
+    canvas.create_text(
+        x0 + 20, y0 + 18, anchor="nw",
+        text="TAILFIN PITCH",
+        fill="#263244", font=("Segoe UI", 16, "bold"),
+    )
+    mode_text = "DEMO SWEEP" if demo_mode else "MANUAL"
+    mode_color = "#1b4cc4" if demo_mode else "#18723b"
+    canvas.create_text(
+        x0 + 20, y0 + 48, anchor="nw",
+        text=mode_text,
+        fill=mode_color, font=("Segoe UI", 11, "bold"),
+    )
+
+    # Subtle reference arc and neutral horizontal line
+    canvas.create_line(
+        cx - radius * 0.9, cy, cx + radius * 1.1, cy,
+        fill="#cbd5e1", dash=(4, 4), width=1,
+    )
+    max_vis = 15.0 * scale
+    canvas.create_arc(
+        cx - radius, cy - radius, cx + radius, cy + radius,
+        start=-max_vis, extent=2.0 * max_vis,
+        style="arc", outline="#94a3b8", width=2,
+    )
+
+    # Rear green hull cone (left of pivot)
+    cone_len = radius * 0.85
+    cone_pts = [
+        cx - cone_len, cy - radius * 0.36,
+        cx - radius * 0.08, cy - radius * 0.14,
+        cx - radius * 0.08, cy + radius * 0.14,
+        cx - cone_len, cy + radius * 0.36,
+    ]
+    canvas.create_polygon(
+        cone_pts, fill="#78c828", outline="#4e8f16", width=2
+    )
+
+    # Pivoting green tailfin airfoil (centered on pivot)
+    rad = math.radians(display_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+
+    def rot2d(lx, ly):
+        return (cx + lx * ca + ly * sa, cy - lx * sa + ly * ca)
+
+    fin_local = [
+        (-radius * 0.22, 0.0),
+        (-radius * 0.05, -radius * 0.10),
+        (radius * 0.85, -radius * 0.04),
+        (radius * 0.95, 0.0),
+        (radius * 0.85, radius * 0.04),
+        (-radius * 0.05, radius * 0.10),
+    ]
+    fin_pts = []
+    for lx, ly in fin_local:
+        px, py = rot2d(lx, ly)
+        fin_pts.extend((px, py))
+
+    canvas.create_polygon(
+        fin_pts, fill="#78c828", outline="#2f5e0c", width=2
+    )
+
+    # Pivot hub
+    hub_r = max(5.0, radius * 0.06)
+    canvas.create_oval(
+        cx - hub_r, cy - hub_r, cx + hub_r, cy + hub_r,
+        fill="#263244", outline="#ffffff", width=1,
+    )
+
+    # Numeric angle readout (always real commanded angle)
+    canvas.create_text(
+        x0 + width / 2.0, cy + radius * 0.85, anchor="n",
+        text=f"{real_deg:+d}°",
+        fill="#263244", font=("Segoe UI", 34, "bold"),
+    )
+    canvas.create_text(
+        x0 + width / 2.0, cy + radius * 0.85 + 52, anchor="n",
+        text=f"Range: -15° to +15°  ({scale:.1f}x visual)",
+        fill="#596579", font=("Segoe UI", 10),
+    )
+
+    # Footer controls hint
+    canvas.create_text(
+        x0 + 20, y0 + height - 18, anchor="sw",
+        text=", / . : -/+1°   r : 0°   d : demo",
+        fill="#38465a", font=("Segoe UI", 10),
+    )

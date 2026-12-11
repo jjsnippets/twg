@@ -37,6 +37,17 @@ static void request_exit(DemoLink *link)
     pthread_mutex_unlock(&link->mutex);
 }
 
+static void enqueue_servo(DemoLink *link, DemoServoCmd cmd)
+{
+    pthread_mutex_lock(&link->mutex);
+    unsigned next = (link->servo_head + 1u) % DEMO_SERVO_QUEUE_CAP;
+    if (next != link->servo_tail) {
+        link->servo_queue[link->servo_head] = cmd;
+        link->servo_head = next;
+    }
+    pthread_mutex_unlock(&link->mutex);
+}
+
 static bool nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -95,7 +106,9 @@ static bool send_bounded(int fd, const char *data, size_t length)
 static bool send_snapshot(DemoLink *link, int fd)
 {
     DemoImuSnapshot snapshot;
-    char line[384];
+    int servo_angle;
+    bool servo_demo;
+    char line[416];
     uint64_t now;
     uint64_t age_ms;
     bool valid;
@@ -103,6 +116,8 @@ static bool send_snapshot(DemoLink *link, int fd)
 
     pthread_mutex_lock(&link->mutex);
     snapshot = link->latest;
+    servo_angle = link->servo_angle;
+    servo_demo = link->servo_demo;
     pthread_mutex_unlock(&link->mutex);
 
     now = demo_now_ns();
@@ -119,12 +134,13 @@ static bool send_snapshot(DemoLink *link, int fd)
     /*
      * D version serial reference epoch sequence age_ms valid phase
      *   tare_id tare_result error accuracy qw qx qy qz
+     *   servo_angle servo_demo
      */
     length = snprintf(
         line, sizeof(line),
         "D 1 %" PRIu64 " %" PRIu32 " %" PRIu32 " %" PRIu64
         " %" PRIu64 " %u %u %" PRIu32 " %d %u %u"
-        " %.9g %.9g %.9g %.9g\n",
+        " %.9g %.9g %.9g %.9g %d %u\n",
         snapshot.serial,
         snapshot.reference,
         snapshot.epoch,
@@ -139,7 +155,9 @@ static bool send_snapshot(DemoLink *link, int fd)
         (double)snapshot.q[0],
         (double)snapshot.q[1],
         (double)snapshot.q[2],
-        (double)snapshot.q[3]);
+        (double)snapshot.q[3],
+        servo_angle,
+        servo_demo ? 1u : 0u);
 
     if (length < 0 || (size_t)length >= sizeof(line)) {
         return false;
@@ -158,6 +176,26 @@ static bool command(DemoLink *link, int fd, const char *line,
 
     if (strcmp(line, "X") == 0) {
         request_exit(link);
+        return true;
+    }
+
+    if (strcmp(line, "M -") == 0) {
+        enqueue_servo(link, DEMO_SERVO_CMD_DEC);
+        return true;
+    }
+
+    if (strcmp(line, "M +") == 0) {
+        enqueue_servo(link, DEMO_SERVO_CMD_INC);
+        return true;
+    }
+
+    if (strcmp(line, "M R") == 0) {
+        enqueue_servo(link, DEMO_SERVO_CMD_RESET);
+        return true;
+    }
+
+    if (strcmp(line, "M D") == 0) {
+        enqueue_servo(link, DEMO_SERVO_CMD_TOGGLE_DEMO);
         return true;
     }
 
@@ -362,10 +400,6 @@ static void *worker(void *argument)
         }
     }
 
-    /*
-     * main calls stop only after closing the IMU. BYE therefore means
-     * that normal application-level sensor cleanup has completed.
-     */
     if (client >= 0) {
         (void)send_bounded(client, "BYE\n", 4u);
         close(client);
@@ -446,10 +480,13 @@ fail:
     return false;
 }
 
-void demo_link_publish(DemoLink *link, const DemoImuSnapshot *snapshot)
+void demo_link_publish(DemoLink *link, const DemoImuSnapshot *snapshot,
+                       int servo_angle, bool servo_demo)
 {
     pthread_mutex_lock(&link->mutex);
     link->latest = *snapshot;
+    link->servo_angle = servo_angle;
+    link->servo_demo = servo_demo;
     pthread_mutex_unlock(&link->mutex);
 }
 
@@ -467,6 +504,22 @@ bool demo_link_take_tare(DemoLink *link, uint32_t *request_id)
 
     pthread_mutex_unlock(&link->mutex);
     return pending;
+}
+
+bool demo_link_take_servo(DemoLink *link, DemoServoCmd *cmd)
+{
+    bool has_cmd = false;
+
+    pthread_mutex_lock(&link->mutex);
+
+    if (link->servo_tail != link->servo_head) {
+        *cmd = link->servo_queue[link->servo_tail];
+        link->servo_tail = (link->servo_tail + 1u) % DEMO_SERVO_QUEUE_CAP;
+        has_cmd = true;
+    }
+
+    pthread_mutex_unlock(&link->mutex);
+    return has_cmd;
 }
 
 bool demo_link_exit_requested(DemoLink *link)
