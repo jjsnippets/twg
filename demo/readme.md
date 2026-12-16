@@ -1,314 +1,179 @@
-# IMU Glider Orientation Demo
+# IMU Glider Orientation & Tailfin Pitch Demo
 
-Live orientation-tracking demo for the research presentation. A BNO085 IMU on the glider is read by a Raspberry Pi, and the orientation is streamed over Wi-Fi to a laptop. The laptop draws a procedural 3D glider that rotates in place to match the physical glider.
+Live orientation-tracking and tailfin actuation demo for the research presentation. A BNO085 9-DoF IMU and a Futaba RS304MD servo motor are connected to a Raspberry Pi 4B. Sensor orientation and servo state are streamed over a dedicated network to a laptop.
 
-The Pi does the sensing and the laptop does the rendering. No video is streamed.
+The laptop renders a split-screen display:
+- **Left 2/3:** 3D procedural glider tracking real-world orientation in place, including synchronous tailfin pitching.
+- **Right 1/3:** 2D close-up of the tailfin pitching mechanism with real-time degree readout, visual exaggeration, and mode indicator.
 
 ```
-BNO085 -> Raspberry Pi (C backend) -> TCP over Wi-Fi -> Laptop (Python + tkinter)
+BNO085 (SPI)   \
+                 --> Raspberry Pi 4B (C backend) --> TCP (Wi-Fi / Ethernet) --> Laptop (Python + tkinter)
+RS304MD (PWM0) /
 ```
 
-This directory is independent of `integrate/`. It uses only the `bno` and `rt` components of this repository. It does not read the pressure sensor.
+This directory is independent of `integrate/`. It does not access the MS5837 pressure sensor.
 
 ## Controls
 
-Both keys work in the laptop window. Click the window first so it has keyboard focus.
+All controls are captured directly by the laptop display window. **Click the window first to ensure keyboard focus.**
 
 | Key | Action |
 |---|---|
-| `t` | Temporary hardware Z-tare, then reset the display reference |
-| `x` | Stop the Pi demo application and close the viewer |
+| `t` | Temporary hardware Z-tare on the BNO085, then reset the display reference pose |
+| `,` | Decrease tailfin angle by 1° (clamped to −15°) |
+| `.` | Increase tailfin angle by 1° (clamped to +15°) |
+| `r` | Reset tailfin angle to 0° (neutral) |
+| `d` | Toggle automated sinusoidal demo sweep (frequency modulates smoothly between 3.5 s and 1.5 s periods) |
+| `x` | Request graceful shutdown of both the Pi demo application and the laptop viewer |
 
-Closing the window behaves like `x`. Neither key shuts down the Raspberry Pi itself.
+Closing the window triggers the same clean exit path as `x`. Neither command powers off or halts the Raspberry Pi OS.
 
-## Directory layout
+## Directory Layout
 
 | Path | Purpose |
 |---|---|
-| `demo/rpi/main.c` | Lifecycle, sensor-owner loop, command dispatch, cleanup |
-| `demo/rpi/demo_imu.c`, `.h` | BNO session wrapper, fresh-orientation acquisition, Z-tare sequence |
-| `demo/rpi/demo_link.c`, `.h` | TCP server, latest-value orientation mailbox, command handling |
+| `demo/rpi/main.c` | Application lifecycle, 1 ms real-time owner loop, tare & servo command dispatch, clean exit |
+| `demo/rpi/demo_imu.c`, `.h` | BNO085 session wrapper, quaternion acquisition, temporary Z-tare sequence |
+| `demo/rpi/demo_servo.c`, `.h` | Linux hardware PWM driver (`/sys/class/pwm`), ±15° clamping, and sinusoidal demo sweep |
+| `demo/rpi/demo_link.c`, `.h` | TCP server, non-blocking telemetry publisher, incoming command parser |
 | `demo/rpi/Makefile` | Builds `demo/rpi/bin/imu_demo` |
-| `demo/laptop/main.py` | Network worker, tkinter window, reference handling, keys, redraw loop |
-| `demo/laptop/glider.py` | Procedural glider mesh, quaternion math, axis mapping, drawing |
+| `demo/motor_test/motor_test.c` | Standalone CLI test utility for the Futaba RS304MD servo |
+| `demo/laptop/main.py` | Network thread, split tkinter window (2/3 3D + 1/3 2D), reference capture, hotkeys |
+| `demo/laptop/glider.py` | Procedural 3D glider mesh, quaternion rotation, and 2D tailfin close-up renderer |
 
 ## Requirements
 
-### Raspberry Pi
+### Raspberry Pi 4B
 
-- The BNO085 wired and working as in the rest of this repository.
-- The same build dependencies as the other Pi applications here: a C compiler, `make`, `libgpiod` with its development headers, and pthreads.
-- The SH-2 submodule checked out.
+- **BNO085 IMU Wiring (PCB revision):**
+  - SPI: SCK (GPIO 11 / Pin 23), MISO (GPIO 9 / Pin 21), MOSI (GPIO 10 / Pin 19)
+  - CS: GPIO 17 (Pin 11)
+  - INT: GPIO 4 (Pin 7)
+  - RST: GPIO 27 (Pin 13)
+  - WAKE: GPIO 22 (Pin 15)
+- **Futaba RS304MD Servo Wiring:**
+  - Signal (White): GPIO 12 (PWM0 / Physical Pin 32)
+  - Power (Red) & Ground (Black): External 5.0 V – 7.4 V power supply (common GND with Pi)
+- Linux hardware PWM overlay enabled in `/boot/firmware/config.txt` (or `/boot/config.txt`):
+  ```ini
+  dtoverlay=pwm,pin=12,func=4
+  ```
+  *(Requires a reboot after adding).*
+- Build dependencies: `gcc`, `make`, `libgpiod-dev`, `pthreads`, `librt`.
+- SH-2 submodule initialized.
 
 ### Laptop
 
-- Python 3 with tkinter. On Windows, the python.org installer includes Tk.
-- No third-party Python packages.
-- A dedicated Wi-Fi network shared by the laptop and the Pi.
+- Python 3.x with tkinter (included by default in official python.org Windows releases).
+- No external Python packages required (uses standard library `math`, `socket`, `threading`, `tkinter`).
+- Dedicated Wi-Fi or Ethernet connection sharing a subnet with the Pi.
 
-## Setup
+## Build and Run
 
-### Branch
-
-```bash
-git status --short            # must be clean first
-git fetch origin
-git switch --no-track -c imu-demo origin/main
-git submodule update --init --recursive
-git rev-parse HEAD            # record this hash
-```
-
-Verified revision: `551fbdf991a344134773735a88ace01936c9fea4`
-
-### Build on the Pi
+### 1. Build on the Raspberry Pi
 
 From the repository root:
 
 ```bash
 git submodule update --init --recursive
-make -C demo/rpi
-```
-
-To rebuild from scratch:
-
-```bash
 make -C demo/rpi clean && make -C demo/rpi
 ```
 
-## Running the demo
-
-### 1. Find the Pi's Wi-Fi address
-
-On the Pi:
-
-```bash
-hostname -I
-```
-
-Use the address on the demo Wi-Fi network.
-
-### 2. Start the Pi backend
-
-From the repository root:
+### 2. Launch the Pi Backend
 
 ```bash
 sudo ./demo/rpi/bin/imu_demo
 ```
 
-Options:
+Optional real-time scheduling:
+```bash
+sudo ./demo/rpi/bin/imu_demo --rt
+```
 
-| Option | Meaning |
-|---|---|
-| `--port N` | TCP port to listen on. Default is 8765. |
-| `--rt` | Try SCHED_FIFO priority 30 and memory locking. The demo continues with a warning if this setup fails. |
+Wait until the console displays:
+```
+Listening on TCP port 8765.
+```
 
-The backend prints `Listening on TCP port 8765.` when it is ready. Whether `sudo` is required depends on your Pi's hardware permissions. Use whatever you use for the other IMU applications.
+### 3. Hold Glider in Reference Pose
 
-### 3. Hold the glider in the reference pose
+Position the physical glider in the **reference pose**:
+- Nose pointing to the audience's screen-left
+- Wings horizontal / parallel to the screen
+- Dorsal / top facing upward
 
-**Reference pose:** nose pointing to the audience's screen-left, body parallel to the screen, top facing up.
+The software assumes this reference pose upon connection; no hardware tare occurs at startup.
 
-The program assumes the glider is already in this pose at startup. The first usable orientation becomes the initial display reference. No hardware tare happens at startup.
+### 4. Launch the Laptop Viewer
 
-### 4. Start the laptop viewer
-
-From `demo/laptop`:
+From `demo/laptop` on the presentation laptop (replace `10.0.1.6` with your Pi's actual IP):
 
 ```powershell
-python main.py <PI_WIFI_IP>
+python main.py 10.0.1.6 --axes=-x,y,-z --inverse-quaternion
 ```
 
-Fullscreen:
-
+To run fullscreen for the presentation:
 ```powershell
-python main.py <PI_WIFI_IP> --fullscreen
+python main.py 10.0.1.6 --axes=-x,y,-z --inverse-quaternion --fullscreen
 ```
 
-Viewer options:
+## Presentation Tuning
 
-| Option | Meaning |
-|---|---|
-| `host` | Pi IPv4 address or hostname (required) |
-| `--port N` | Must match the Pi. Default is 8765. |
-| `--fullscreen` | Fullscreen window |
-| `--axes SPEC` | Sensor-to-model axis mapping. Default is `-x,-y,-z`. If the value starts with `-`, write `--axes=-x,-y,-z`. |
-| `--azimuth DEG`, `--elevation DEG` | Fixed camera angles. Defaults are 20 and 25. |
-| `--inverse-quaternion` | Diagnostic option that transposes incoming quaternion rotations. |
+At the top of `demo/laptop/main.py`:
 
-`--inverse-quaternion` changes the quaternion convention used by the viewer. Do not change `--axes` and `--inverse-quaternion` at the same time while diagnosing. Record which one the validation below required.
-
-### 5. Re-reference during the demo
-
-Hold the real glider in the reference pose and press `t` in the viewer. The viewer shows a taring message while the Pi works. When the tare finishes, the virtual glider returns to the reference pose and tracking resumes.
-
-Repeated `t` presses while a tare is running are ignored.
-
-### 6. Stop
-
-Press `x` or close the window. The viewer asks the Pi application to exit, waits briefly for its acknowledgment, then closes. The Pi remains powered and running.
-
-If the Pi does not acknowledge, the viewer prints a warning and the backend may still be running. Stop it with Ctrl+C in its terminal.
-
-## What `t` actually does
-
-1. The viewer sends a tare request with a unique ID.
-2. The Pi stops publishing valid orientation and reconfigures the sensor for tare.
-3. After a settling interval, it issues a temporary Z-axis tare (`IMU_SESSION_TARE_AXES_Z`). Z-tare changes heading without changing tilt.
-4. It never calls persist-tare, so nothing is written to flash. The change is lost on a sensor reset.
-5. It restores normal acquisition and waits for fresh data.
-6. The Pi increments a reference counter. The viewer sees the change and captures the new orientation as its display baseline.
-
-The display reset makes your held pose match the on-screen reference pose, including any small tilt in how you hold it. It is a display baseline and does not recalibrate or level the sensor.
-
-The tare is not instantaneous. It has these built-in intervals, plus configuration and command time:
-
-| Stage | Interval |
-|---|---|
-| Settle before tare | 2 s |
-| Post-tare observation | 0.5 s |
-| Restore settle | 0.3 s |
-
-The README makes no end-to-end latency claim. Measure it on your hardware before presenting.
-
-## Network setup
-
-- The Pi listens on TCP port 8765 on all interfaces. The laptop connects outbound to the Pi.
-- The protocol has no authentication or encryption. Use it only on your own isolated demo network.
-- Many access points enable client isolation, which blocks laptop-to-Pi traffic. If the viewer cannot connect, check this first.
-- Test reachability from the laptop before the demo:
-
-```powershell
-Test-NetConnection <PI_WIFI_IP> -Port 8765
+```python
+TAIL_DISPLAY_SCALE = 1.5   # Exaggeration factor on screen (readout still shows true degrees)
+TAIL_DISPLAY_SIGN  = 1     # Set to -1 to invert the visual tailfin pitch direction
 ```
 
-This test needs the Pi backend already running.
+At the top of `demo/rpi/demo_servo.c`:
 
-- Use a fixed address or DHCP reservation for the Pi so the launch command does not change.
-- Do not depend on the venue's network. Bring your own router or hotspot.
-
-## Reconnection and stale data
-
-| Condition | Viewer behavior |
-|---|---|
-| Not connected | Shows "Disconnected" and keeps retrying about every 0.75 s |
-| No telemetry for more than 0.75 s | Holds the last pose and shows a stale message |
-| IMU data older than 250 ms | Holds the last pose and shows a stale message |
-| No telemetry for 2 s | Drops the connection and reconnects |
-| IMU fault reported by the Pi | Shows the fault reason and holds the last pose |
-
-Telemetry is a latest-value stream. If the viewer falls behind, older poses are skipped. A new connection starts a new session, so the viewer resets its display reference.
-
-## Pre-demo validation checklist
-
-Run this on the actual hardware, laptop, and network, using the same launch command as the presentation.
-
-1. The Pi builds from a clean checkout of the branch.
-2. The viewer connects and shows "Tracking" with the glider in the reference pose.
-3. Rotation directions, each tested separately:
-   - nose up and down
-   - each wing down in turn
-   - nose left and right
-4. A combined rotation stays consistent with the real glider.
-5. Repeat step 3 after pressing `t`.
-6. Stop and restart both programs, then repeat steps 2 and 3. Results must be the same on every run.
-7. Press `t` several times in a row.
-8. Press `x` at different moments, including while a tare is running. The Pi should stay powered.
-9. Disconnect and reconnect Wi-Fi while running. The viewer should recover without a restart.
-10. If presenting fullscreen, confirm `t` and `x` work in that mode.
-11. Run the whole sequence with no internet connection.
-
-Record the result of each item before the presentation.
-
-## Known limitations
-
-- **Axis mapping needs verification.** The stated mounting (+X forward, +Y left, +Z down) is not a right-handed frame. The default `--axes=-x,-y,-z` is a reflected mapping, and the viewer prints a warning when it is used. In the viewer's rotation math this default mapping cancels out. If rotations behave wrongly, the cause may be the quaternion convention (`--inverse-quaternion`) or a real mounting mismatch. Resolve it by testing, and write the working configuration into the "Validated launch command" field above.
-- **Wrong convention can look correct at rest.** The glider can look right in the reference pose while its pitch and roll axes are wrong. Test each rotation separately, as in the checklist.
-- **Heading depends on the Rotation Vector.** It uses the magnetometer. Magnetic interference near the demo area can affect heading and make results differ between runs.
-- **Tare failure is not fully handled.** A failed tare returns to normal tracking where possible, but sensor recovery is not guaranteed. An unrecoverable sensor fault leaves the viewer open with a warning and requires restarting the Pi backend.
-- **Unused sensor reports.** The reused session also enables linear acceleration and calibrated gyro reports at 100 Hz. The demo does not use them.
-- **Rendering is approximate.** The glider uses painter's-algorithm depth ordering with flat shading. Some overlapping faces may sort incorrectly at certain angles.
-- **Single client.** The Pi accepts one laptop connection at a time.
-- **Rotation only.** The glider turns in place. Moving the real glider sideways does not move the virtual one.
-- **No measured latency.** No end-to-end motion-to-screen latency has been measured.
-
-## Troubleshooting
-
-| Symptom | What to check |
-|---|---|
-| Viewer stays on "Disconnected" | Pi backend running? Correct IP and port? Same Wi-Fi network? Client isolation off? |
-| Build fails on missing SH-2 files | Run `git submodule update --init --recursive` |
-| Build fails on `gpiod` | Install the libgpiod development package your Pi OS uses |
-| Pi prints an IMU startup failure | Check wiring and power. Confirm the other IMU applications still run. |
-| "Tare unavailable" | Wait for "Tracking" and fresh IMU data before pressing `t` |
-| Keys do nothing | Click the window to give it focus |
-| Port already in use | A previous backend may still be running. Stop it or pass `--port`. |
-| Glider looks wrong but moves | Re-run the validation checklist. See the axis mapping limitation. |
-| Window blurry on a high-DPI display | Fix DPI scaling in Windows and restart the viewer |
-
-## Protocol reference
-
-The link is one TCP connection carrying newline-delimited ASCII text.
-
-### Pi to laptop
-
-| Line | Meaning |
-|---|---|
-| `H 1 <session>` | Handshake with protocol version 1 and a session ID |
-| `D 1 ...` | Orientation frame, sent about every 20 ms |
-| `E <id>` | Tare request `<id>` was rejected |
-| `BYE` | The application has cleaned up and is stopping |
-
-The `D` frame carries these fields after the version:
-
+```c
+#define DEMO_PERIOD_SLOW_SEC 3.5    /* Slowest period during demo sweep */
+#define DEMO_PERIOD_FAST_SEC 1.5    /* Fastest period during demo sweep */
+#define DEMO_RAMP_SEC        10.0   /* Ramp duration between periods */
 ```
-serial reference epoch sequence age_ms valid phase tare_id tare_result error accuracy qw qx qy qz
-```
+
+## What `t` Does
+
+Pressing `t` executes a temporary hardware Z-tare on the BNO085:
+1. Puts the BNO085 session into configuration mode and allows it to settle for 2.0 s.
+2. Sends the tare command targeting only the Z axis (`IMU_SESSION_TARE_AXES_Z`), re-referencing heading without altering pitch/roll gravity vectors.
+3. Does **not** write to non-volatile flash (no persistence requested).
+4. Restores 100 Hz production sampling and increments the reference counter.
+5. The laptop viewer captures the first fresh post-tare quaternion as its display baseline.
+
+## Network Protocol Reference
+
+Single TCP stream carrying newline-delimited ASCII strings on port `8765`.
+
+### Pi to Laptop
+
+| Format | Description |
+|---|---|
+| `H 1 <session_id>` | Initial connection handshake |
+| `D 1 <serial> <reference> <epoch> <seq> <age_ms> <valid> <phase> <tare_id> <tare_result> <error> <acc> <qw> <qx> <qy> <qz> <servo_angle> <servo_demo>` | 50 Hz telemetry frame |
+| `E <tare_id>` | Tare request rejected (sensor busy) |
+| `BYE` | Clean backend shutdown acknowledgment |
 
 ### Laptop to Pi
 
-| Line | Meaning |
+| Command | Action |
 |---|---|
-| `T <id>` | Request a Z-tare with a non-zero unique ID |
-| `X` | Request application exit |
+| `T <id>` | Trigger temporary Z-tare with sequence ID `<id>` |
+| `M -` | Step servo −1° |
+| `M +` | Step servo +1° |
+| `M R` | Reset servo to 0° |
+| `M D` | Toggle automated demo sweep |
+| `X` | Request application termination |
 
-### Phase codes
+## Pre-Presentation Checklist
 
-| Code | Phase |
-|---|---|
-| 0 | Starting |
-| 1 | Tracking |
-| 2 | Tare settle |
-| 3 | Tare post-observation |
-| 4 | Restoring |
-| 5 | Fault |
-
-### Tare result codes
-
-| Code | Meaning |
-|---|---|
-| 0 | No tare requested |
-| 1 | In progress |
-| 2 | Completed |
-| -1 | Failed |
-
-### Error codes
-
-| Code | Meaning |
-|---|---|
-| 0 | None |
-| 1 | Startup failed |
-| 2 | Session fault |
-| 3 | Tare configuration failed |
-| 4 | Tare command failed |
-| 5 | No usable tare-stage orientation |
-| 6 | Could not restore acquisition |
-| 7 | No usable startup orientation |
-| 8 | Sensor reset detected |
-
-## Operating notes
-
-- Start the Pi backend first, then the viewer.
-- Use `x` for a normal shutdown instead of killing the processes.
-- After a sensor fault or reset, restart the Pi backend.
-- Do not run another application that uses the IMU at the same time.
-- Keep a rehearsed fallback, such as a short screen recording of a working run, in case hardware or Wi-Fi fails during the presentation.
+- [ ] Confirm common ground between the external servo power supply and the Raspberry Pi header.
+- [ ] Ensure the router / Wi-Fi access point has client isolation turned off.
+- [ ] Verify `Test-NetConnection 10.0.1.6 -Port 8765` connects cleanly from the laptop.
+- [ ] Test `t` (tare) with the glider held parallel to the screen.
+- [ ] Test `.` and `,` to confirm tailfin actuation through its full range.
+- [ ] Test `d` to confirm the frequency-modulated sweep runs smoothly.
+- [ ] Press `x` to verify both the viewer closes and the Pi backend exits cleanly.
