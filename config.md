@@ -53,6 +53,7 @@ sudo nano /boot/firmware/config.txt
 ```ini
 dtparam=spi=on
 dtparam=i2c_arm=on
+dtparam=i2c_arm_baudrate=400000
 dtparam=audio=off
 dtoverlay=pwm,pin=12,func=4
 ```
